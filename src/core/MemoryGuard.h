@@ -30,6 +30,19 @@ public:
     /// Critical threshold where the emergency pool is released for OS recovery (8 KB)
     static constexpr size_t CRITICAL_HEAP_FLOOR  = 8192;
 
+    /// Free-heap floor for verified official apps in trusted mode (4 KB). Kept above zero on
+    /// purpose: Wi-Fi, the logger and the crash screen still need a little RAM, and a Lua
+    /// out-of-memory error is recoverable where an empty heap reboots the ESP32.
+    static constexpr size_t TRUSTED_HEAP_FLOOR   = 4096;
+
+    /**
+     * @brief Trusted mode for signature-verified official apps: the 6 KB emergency pool is
+     * handed to the app, the 10 KB / 8 KB floors drop to TRUSTED_HEAP_FLOOR and the 64 KB
+     * single-allocation cap is lifted. Cleared when the script ends.
+     */
+    static void setTrustedMode(bool trusted);
+    static bool isTrustedMode();
+
     /**
      * @brief Initialize the emergency RAM reserve pool at OS startup.
      */
@@ -82,6 +95,7 @@ private:
     static void* s_emergencyPool;
     static volatile bool s_oomTriggered;
     static char s_oomReason[64];
+    static bool s_trusted;
 };
 
 } // namespace core

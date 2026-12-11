@@ -14,6 +14,19 @@ namespace core {
 void*         MemoryGuard::s_emergencyPool = nullptr;
 volatile bool MemoryGuard::s_oomTriggered  = false;
 char          MemoryGuard::s_oomReason[64] = {0};
+bool          MemoryGuard::s_trusted       = false;
+
+void MemoryGuard::setTrustedMode(bool trusted) {
+    s_trusted = trusted;
+    if (trusted && s_emergencyPool != nullptr) {
+        // hand the reserve to the verified app (silently: this is not an OOM event)
+        void* ptr = s_emergencyPool;
+        s_emergencyPool = nullptr;
+        vPortFree(ptr);
+    }
+}
+
+bool MemoryGuard::isTrustedMode() { return s_trusted; }
 
 void MemoryGuard::init() {
     s_oomTriggered = false;
@@ -24,6 +37,9 @@ void MemoryGuard::init() {
 bool MemoryGuard::reclaimEmergencyPool() {
     if (s_emergencyPool != nullptr) {
         return true;
+    }
+    if (s_trusted) {
+        return false; // the verified app is using the reserve
     }
     size_t freeNow = xPortGetFreeHeapSize();
     if (freeNow > (EMERGENCY_POOL_BYTES + LUA_HARD_HEAP_FLOOR)) {
@@ -57,6 +73,13 @@ bool MemoryGuard::hasEmergencyPool() {
 
 bool MemoryGuard::ensureHeapFloor(size_t additionalBytes) {
     size_t freeHeap = xPortGetFreeHeapSize();
+    if (s_trusted) {
+        if (freeHeap < (TRUSTED_HEAP_FLOOR + additionalBytes)) {
+            s_oomTriggered = true;
+            return false;
+        }
+        return true;
+    }
     if (freeHeap < CRITICAL_HEAP_FLOOR) {
         s_oomTriggered = true;
         releaseEmergencyPool("Critical Heap (<8KB)");
@@ -106,14 +129,15 @@ void* MemoryGuard::luaSandboxedAlloc(void* ud, void* ptr, size_t osize, size_t n
     size_t delta = (ptr != nullptr) ? (nsize - osize) : nsize;
 
     // Reject absurd single-allocation requests (> 64 KB) immediately
-    if (delta > 65536) {
+    if (delta > 65536 && !s_trusted) {
         s_oomTriggered = true;
         releaseEmergencyPool("Lua alloc >64KB rejected");
         return nullptr;
     }
 
     size_t freeHeap = xPortGetFreeHeapSize();
-    if (freeHeap <= (LUA_HARD_HEAP_FLOOR + delta)) {
+    size_t floor = s_trusted ? TRUSTED_HEAP_FLOOR : LUA_HARD_HEAP_FLOOR;
+    if (freeHeap <= (floor + delta)) {
         s_oomTriggered = true;
         char reason[64];
         snprintf(reason, sizeof(reason), "Lua OOM: %uB free, req +%uB",

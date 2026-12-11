@@ -13,6 +13,7 @@
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/MemoryGuard.h"
+#include "core/AppSignature.h"
 #include "core/TimeService.h"
 #include "core/LuaIconCodec.h"
 #include "core/ImageCodec.h"
@@ -1852,6 +1853,17 @@ void DynamicScriptApp::runScript() {
         wantLandscape = detectLandscapeScript(head);
     }
     ui::UIManager::setOrientation(wantLandscape);
+
+    // Official apps (valid "-- @signature:" line) run in trusted memory mode: they get the
+    // emergency reserve and a lower heap floor. Unsigned or tampered apps stay sandboxed.
+    AppSignature::Result sig = AppSignature::verifyFile(m_path);
+    if (sig == AppSignature::Result::VALID) {
+        core::MemoryGuard::setTrustedMode(true);
+        LOG_INFO("LUA", "Verified official app %s: trusted memory mode", m_path);
+    } else if (sig == AppSignature::Result::INVALID) {
+        LOG_WARN("LUA", "Bad signature on %s (modified?): running sandboxed", m_path);
+    }
+
     LOG_INFO("LUA", "Executing %s (%s, %u B, FreeHeap=%u B)",
              m_path, wantLandscape ? "landscape" : "portrait",
              (unsigned)StorageHAL::getFileSize(m_path), (unsigned)xPortGetFreeHeapSize());
@@ -1869,6 +1881,7 @@ void DynamicScriptApp::runScript() {
         snprintf(m_error, sizeof(m_error), "Out of memory creating Lua VM");
         LOG_FATAL("LUA", "Out of memory creating Lua VM for %s", m_path);
         m_finished = true;
+        core::MemoryGuard::setTrustedMode(false);
         core::MemoryGuard::reclaimEmergencyPool();
         return;
     }
@@ -1914,7 +1927,9 @@ void DynamicScriptApp::runScript() {
     s_wakeRedraw = false;
     lua_close(L);
 
-    // After closing the Lua VM (which freed all script allocations), reclaim emergency reserve pool
+    // After closing the Lua VM (which freed all script allocations), leave trusted mode and
+    // reclaim the emergency reserve pool
+    core::MemoryGuard::setTrustedMode(false);
     core::MemoryGuard::reclaimEmergencyPool();
 
     m_finished = true;
