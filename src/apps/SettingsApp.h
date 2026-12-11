@@ -36,7 +36,7 @@ public:
 
     void onCreate() override;
     void onResume() override;
-    void onRedrawRequest() override { m_needsFullRedraw = true; }
+    void onRedrawRequest() override { m_needsFullRedraw = true; m_bodyOnlyRedraw = false; }
     void onUpdate() override;
     void onRender(TFT_eSPI &display, int vx, int vy, int vw, int vh) override;
     void onTouch(uint16_t x, uint16_t y, bool pressed) override;
@@ -52,6 +52,8 @@ private:
 
     SettingsPage m_currentPage;
     bool         m_needsFullRedraw;
+    bool         m_bodyOnlyRedraw = false; ///< drag updates: skip the (unchanged) header
+    void drawPageBody(TFT_eSPI &display, int vx, int vy, int vw, int vh);
     bool         m_wasPressed;
     bool         m_isDraggingSlider;
     bool         m_isDraggingScroll;

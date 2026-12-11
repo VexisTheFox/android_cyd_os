@@ -913,6 +913,16 @@ void SettingsApp::drawUpdateResetPage(TFT_eSPI &display, int vx, int vy, int vw,
 // SCROLLABLE ABOUT PAGE WITH LARGE TEXT & TELEMETRY
 // ============================================================================
 
+// Strip currently being composed by onRender() (s_bandH == 0: drawing straight to the panel)
+static int s_bandTop = 0;
+static int s_bandH   = 0;
+
+// Maps absolute screen coordinates into the strip sprite. The height y+h clips the
+// viewport to exactly the strip: sprite primitives clip only against the viewport.
+static void bandClip(TFT_eSPI &d, int w = 240) {
+    d.setViewport(0, -s_bandTop, w, s_bandTop + s_bandH, true);
+}
+
 void SettingsApp::drawAboutPage(TFT_eSPI &display, int vx, int vy, int vw, int vh) {
     int bodyY = vy + HEADER_H;
     int bodyH = vh - HEADER_H;
@@ -921,7 +931,13 @@ void SettingsApp::drawAboutPage(TFT_eSPI &display, int vx, int vy, int vw, int v
     if (m_aboutScrollY > maxScroll) m_aboutScrollY = maxScroll;
     if (m_aboutScrollY < 0) m_aboutScrollY = 0;
 
-    display.setViewport(vx, bodyY, vw, bodyH);
+    if (s_bandH > 0) {
+        // Composing a strip: put the datum at the body origin (bodyY - stripTop) and
+        // clip to the strip rows (strips start at bodyY, so the header is never touched)
+        display.setViewport(vx, bodyY - s_bandTop, vw, s_bandTop + s_bandH - bodyY, true);
+    } else {
+        display.setViewport(vx, bodyY, vw, bodyH);
+    }
     display.fillRect(0, 0, vw, bodyH, COLOR_BG);
 
     int cardX = 6;
@@ -1052,7 +1068,7 @@ void SettingsApp::drawAboutPage(TFT_eSPI &display, int vx, int vy, int vw, int v
     display.setTextColor(COLOR_WHITE, 0x0352);
     display.drawString("CHECK FOR UPDATES NOW", cardX + cardW / 2, c4Y + 42);
 
-    display.resetViewport();
+    if (s_bandH > 0) bandClip(display, vw); else display.resetViewport();
 
     // Scrollbar Indicator on Right Edge
     if (maxScroll > 0) {
@@ -1067,8 +1083,40 @@ void SettingsApp::drawAboutPage(TFT_eSPI &display, int vx, int vy, int vw, int v
 void SettingsApp::onRender(TFT_eSPI &display, int vx, int vy, int vw, int vh) {
     if (!m_needsFullRedraw) return;
     m_needsFullRedraw = false;
+    bool bodyOnly = m_bodyOnlyRedraw;
+    m_bodyOnlyRedraw = false;
 
-    drawHeader(display, vx, vy, vw);
+    if (!bodyOnly) {
+        drawHeader(display, vx, vy, vw);
+    }
+
+    // Flicker-free body: compose the page in off-screen strips and push each finished
+    // strip in one transfer. Previously every redraw (each About-page drag step, each
+    // brightness-slider step, every toggle) cleared the body on the panel and repainted
+    // card by card, which flashed. Falls back to direct drawing if heap is short.
+    const int bodyY = vy + HEADER_H;
+    const int bodyBot = vy + vh;
+    static constexpr int BAND_H = 62; // 240x62x2 = 30 KB, freed right after the frame
+    TFT_eSprite band(&display);
+    band.setColorDepth(16);
+    if (band.createSprite(vw, BAND_H) == nullptr) {
+        drawPageBody(display, vx, vy, vw, vh);
+        return;
+    }
+    for (int y = bodyY; y < bodyBot; y += BAND_H) {
+        int h = (y + BAND_H > bodyBot) ? (bodyBot - y) : BAND_H;
+        s_bandTop = y;
+        s_bandH = h;
+        bandClip(band, vw);
+        drawPageBody(band, vx, vy, vw, vh);
+        band.resetViewport();
+        band.pushSprite(vx, y, 0, 0, vw, h);
+    }
+    s_bandH = 0;
+    band.deleteSprite();
+}
+
+void SettingsApp::drawPageBody(TFT_eSPI &display, int vx, int vy, int vw, int vh) {
     switch (m_currentPage) {
         case SettingsPage::MAIN_MENU:     drawMainMenu(display, vx, vy, vw, vh); break;
         case SettingsPage::WIFI:          drawWifiPage(display, vx, vy, vw, vh); break;
@@ -1511,6 +1559,7 @@ void SettingsApp::onTouch(uint16_t x, uint16_t y, bool pressed) {
                     if (newScroll > maxScroll) newScroll = maxScroll;
                     if (abs(newScroll - m_aboutScrollY) >= 2) {
                         m_aboutScrollY = newScroll;
+                        if (!m_needsFullRedraw) m_bodyOnlyRedraw = true;
                         m_needsFullRedraw = true;
                     }
                 }
@@ -1528,6 +1577,7 @@ void SettingsApp::onTouch(uint16_t x, uint16_t y, bool pressed) {
                 if (pct != (int)m_brightness) {
                     m_brightness = (uint8_t)pct;
                     hal::setBacklight(m_brightness);
+                    if (!m_needsFullRedraw) m_bodyOnlyRedraw = true;
                     m_needsFullRedraw = true;
                 }
                 m_isDraggingSlider = true;
