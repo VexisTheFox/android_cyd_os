@@ -692,6 +692,67 @@ static int sys_getScreenSize(lua_State* L) {
     return 2;
 }
 
+// ---------------------------------------------------------------------------
+// Streaming script loader: feeds the Lua compiler from the file in 512-byte chunks.
+// Previously the whole source was read into one String first, so compiling a 30 KB
+// script needed ~30 KB of contiguous heap for the text *on top of* the compiler's own
+// allocations, and larger apps died in the OOM guard before running a single line.
+// ---------------------------------------------------------------------------
+static char s_loadBuf[512]; // one load at a time (nested sys.runScript loads after the outer one finished)
+
+static const char* scriptChunkReader(lua_State* L, void* ud, size_t* size) {
+    (void)L;
+    File* f = (File*)ud;
+    int n = f->read((uint8_t*)s_loadBuf, sizeof(s_loadBuf));
+    if (n <= 0) {
+        *size = 0;
+        return nullptr;
+    }
+    *size = (size_t)n;
+    return s_loadBuf;
+}
+
+static File openScriptFile(const char* path) {
+    if (strncmp(path, "/sd/", 4) == 0) {
+        if (!StorageHAL::isSDMounted()) return File();
+        return SD.open(path + 3, FILE_READ);
+    }
+    return LittleFS.open(path, "r");
+}
+
+// Compile `path` onto the Lua stack (function or error message), like luaL_loadfile.
+static int loadScriptStreamed(lua_State* L, const char* path, size_t* outSize = nullptr) {
+    File f = openScriptFile(path);
+    if (!f || f.isDirectory()) {
+        lua_pushfstring(L, "cannot open %s", path);
+        return LUA_ERRFILE;
+    }
+    if (outSize) *outSize = f.size();
+    char chunkName[72];
+    snprintf(chunkName, sizeof(chunkName), "@%s", path);
+    int rc = lua_load(L, scriptChunkReader, &f, chunkName, "t"); // text only, no bytecode
+    f.close();
+    return rc;
+}
+
+// Read only the head of a script (header comments + setup code) for orientation detection
+static bool readScriptHead(const char* path, String& out, size_t maxBytes) {
+    out = "";
+    File f = openScriptFile(path);
+    if (!f || f.isDirectory()) return false;
+    size_t want = f.size();
+    if (want > maxBytes) want = maxBytes;
+    if (!out.reserve(want + 1)) { f.close(); return false; }
+    char chunk[256];
+    while (out.length() < want) {
+        size_t n = f.read((uint8_t*)chunk, min(sizeof(chunk), want - out.length()));
+        if (n == 0) break;
+        out.concat(chunk, n);
+    }
+    f.close();
+    return true;
+}
+
 static bool detectLandscapeScript(const String& src) {
     const char* raw = src.c_str();
     if (!raw) return false;
@@ -859,16 +920,9 @@ static int sys_runScript(lua_State* L) {
         lua_pushstring(L, "File not found or invalid size");
         return 2;
     }
-    LUA_CHECK_HEAP(L, fsz + 2048);
+    LUA_CHECK_HEAP(L, 2048);
 
-    String src;
-    if (!StorageHAL::readFile(path, src)) {
-        lua_pushboolean(L, false);
-        lua_pushstring(L, "File not found or unreadable");
-        return 2;
-    }
-    int rc = luaL_loadbuffer(L, src.c_str(), src.length(), path);
-    src = String(); // release source text immediately before executing
+    int rc = loadScriptStreamed(L, path);  // streamed: no full-source copy in RAM
     if (rc != LUA_OK) {
         lua_pushboolean(L, false);
         lua_insert(L, -2);
@@ -1783,20 +1837,24 @@ void DynamicScriptApp::runScript() {
     core::MemoryGuard::clearOOMFlag();
     core::MemoryGuard::reclaimEmergencyPool();
 
-    String src;
-    if (!StorageHAL::readFile(m_path, src)) {
-        snprintf(m_error, sizeof(m_error), "Cannot read %s", m_path);
-        LOG_ERROR("LUA", "Cannot read script %s", m_path);
-        m_finished = true;
-        return;
+    // Compatibility Layer: auto-detect whether script targets Landscape (320x240) or
+    // Portrait (240x320) from the first 4 KB only (header + setup); the full source is
+    // streamed into the compiler below and never held in RAM as one block.
+    bool wantLandscape;
+    {
+        String head;
+        if (!readScriptHead(m_path, head, 4096)) {
+            snprintf(m_error, sizeof(m_error), "Cannot read %s", m_path);
+            LOG_ERROR("LUA", "Cannot read script %s", m_path);
+            m_finished = true;
+            return;
+        }
+        wantLandscape = detectLandscapeScript(head);
     }
-
-    // Compatibility Layer: auto-detect whether script targets Landscape (320x240) or Portrait (240x320)
-    bool wantLandscape = detectLandscapeScript(src);
     ui::UIManager::setOrientation(wantLandscape);
     LOG_INFO("LUA", "Executing %s (%s, %u B, FreeHeap=%u B)",
              m_path, wantLandscape ? "landscape" : "portrait",
-             (unsigned)src.length(), (unsigned)xPortGetFreeHeapSize());
+             (unsigned)StorageHAL::getFileSize(m_path), (unsigned)xPortGetFreeHeapSize());
 
     // Clear active viewport once; afterwards the script owns the viewport
     TFT_eSPI& d = hal::getDisplay();
@@ -1824,9 +1882,7 @@ void DynamicScriptApp::runScript() {
     s_running = true;
     s_activeL = L;
 
-    int rc = luaL_loadbuffer(L, src.c_str(), src.length(), m_path);
-    // Immediately release script source String from heap before running script bytecode!
-    src = String();
+    int rc = loadScriptStreamed(L, m_path);
 
     if (rc == LUA_OK) {
         rc = lua_pcall(L, 0, 0, 0);
