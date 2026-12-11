@@ -41,22 +41,9 @@ StatusBar::~StatusBar() {
 
 void StatusBar::init(TFT_eSPI* display, bool useSprite) {
     m_display = (display != nullptr) ? display : &hal::getDisplay();
+    // No persistent sprite any more: render() borrows a small strip buffer only while it
+    // draws (saves 9.6 KB portrait / 12.8 KB landscape of heap for the whole uptime).
     m_useSprite = useSprite;
-
-    if (m_useSprite && !m_spriteAllocated) {
-        m_sprite = new TFT_eSprite(m_display);
-        m_sprite->setColorDepth(16);
-        void* ptr = m_sprite->createSprite(STATUS_BAR_WIDTH, STATUS_BAR_HEIGHT);
-        if (ptr != nullptr) {
-            m_spriteAllocated = true;
-        } else {
-            // RAM allocation failed; fall back cleanly to direct TFT drawing
-            delete m_sprite;
-            m_sprite = nullptr;
-            m_spriteAllocated = false;
-        }
-    }
-
     m_dirty = true;
 }
 
@@ -129,16 +116,33 @@ void StatusBar::render(bool forceRedraw) {
     }
 
     int16_t curW = m_display->width();
-    if (m_useSprite && m_sprite != nullptr && m_spriteAllocated && m_sprite->width() != curW) {
-        m_sprite->deleteSprite();
-        m_spriteAllocated = (m_sprite->createSprite(curW, STATUS_BAR_HEIGHT) != nullptr);
+    bool drawn = false;
+
+    if (m_useSprite) {
+        // Flicker-free path: compose the bar in two 10-row strips in a temporary sprite
+        // (max 320x10x2 = 6.4 KB, freed right after) and push each finished strip.
+        // Skipped when heap is tight so a running app is never squeezed by the bar.
+        static constexpr int16_t STRIP_H = STATUS_BAR_HEIGHT / 2;
+        const size_t need = (size_t)curW * STRIP_H * 2;
+        if (xPortGetFreeHeapSize() > need + 16384) {
+            TFT_eSprite strip(m_display);
+            strip.setColorDepth(16);
+            if (strip.createSprite(curW, STRIP_H) != nullptr) {
+                for (int16_t y = 0; y < STATUS_BAR_HEIGHT; y += STRIP_H) {
+                    // datum at -y maps bar row y to strip row 0; height y+STRIP_H clips
+                    // the viewport to exactly the strip
+                    strip.setViewport(0, -y, curW, y + STRIP_H, true);
+                    renderToTarget(strip, 0, 0);
+                    strip.resetViewport();
+                    strip.pushSprite(STATUS_BAR_X, STATUS_BAR_Y + y);
+                }
+                strip.deleteSprite();
+                drawn = true;
+            }
+        }
     }
 
-    if (m_useSprite && m_spriteAllocated && m_sprite != nullptr) {
-        // Offscreen double-buffer rendering: zero flicker, zero tearing
-        renderToTarget(*m_sprite, 0, 0);
-        m_sprite->pushSprite(STATUS_BAR_X, STATUS_BAR_Y);
-    } else {
+    if (!drawn) {
         // Direct-to-display rendering (fallback or low-memory mode)
         renderToTarget(*m_display, STATUS_BAR_X, STATUS_BAR_Y);
     }
