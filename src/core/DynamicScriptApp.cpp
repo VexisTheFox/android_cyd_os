@@ -15,6 +15,8 @@
 #include "core/MemoryGuard.h"
 #include "core/TimeService.h"
 #include "core/LuaIconCodec.h"
+#include "core/ImageCodec.h"
+#include "core/Version.h"
 #include "hal/BoardHAL.h"
 #include "hal/DisplayHAL.h"
 #include "ui/UIManager.h"
@@ -209,6 +211,8 @@ struct JpegDecodeCtx {
     File file;
     int16_t drawX;
     int16_t drawY;
+    int16_t boxX;
+    int16_t boxY;
     int16_t maxW;
     int16_t maxH;
 };
@@ -227,28 +231,10 @@ static UINT jpegInFunc(JDEC* jd, BYTE* buff, UINT nbyte) {
 static UINT jpegOutFunc(JDEC* jd, void* bitmap, JRECT* rect) {
     JpegDecodeCtx* ctx = (JpegDecodeCtx*)jd->device;
     if (!ctx || !bitmap || !rect) return 0;
-    TFT_eSPI& d = tft();
-    uint8_t* src = (uint8_t*)bitmap;
     int w = (int)(rect->right - rect->left + 1);
     int h = (int)(rect->bottom - rect->top + 1);
-
-    for (int ry = 0; ry < h; ry++) {
-        int py = ctx->drawY + (int)rect->top + ry;
-        if (py < ctx->drawY || py >= ctx->drawY + ctx->maxH) {
-            src += w * 3;
-            continue;
-        }
-        for (int rx = 0; rx < w; rx++) {
-            int px = ctx->drawX + (int)rect->left + rx;
-            uint8_t r = src[0];
-            uint8_t g = src[1];
-            uint8_t b = src[2];
-            src += 3;
-            if (px >= ctx->drawX && px < ctx->drawX + ctx->maxW) {
-                d.drawPixel(px, py, d.color565(r, g, b));
-            }
-        }
-    }
+    core::img::jpegDrawBlock(tft(), (const uint8_t*)bitmap, (int)rect->left, (int)rect->top, w, h,
+                             ctx->drawX, ctx->drawY, ctx->boxX, ctx->boxY, ctx->maxW, ctx->maxH);
     return 1;
 }
 
@@ -283,26 +269,17 @@ static bool renderBmpFile(File& f, int boxX, int boxY, int maxW, int maxH, int& 
     uint32_t rowStride = ((bmpW * bpp + 31) / 32) * 4;
     TFT_eSPI& d = tft();
 
+    // One buffered row read + one SPI push per output row (was a seek+read+drawPixel per pixel)
+    static constexpr int MAX_LINE = 320;
+    uint16_t line[MAX_LINE];
+    int pushW = (dispW > MAX_LINE) ? MAX_LINE : dispW;
+
     for (int dy = 0; dy < dispH; dy++) {
         int srcY = dy * scale;
         int fileRow = topDown ? srcY : (bmpH - 1 - srcY);
-        f.seek(dataOffset + (uint32_t)fileRow * rowStride);
-
-        for (int dx = 0; dx < dispW; dx++) {
-            int srcX = dx * scale;
-            f.seek(dataOffset + (uint32_t)fileRow * rowStride + (uint32_t)srcX * (bpp / 8));
-            uint16_t col = 0;
-            if (bpp == 24 || bpp == 32) {
-                uint8_t px[4] = {0};
-                f.read(px, bpp / 8);
-                col = d.color565(px[2], px[1], px[0]);
-            } else if (bpp == 16) {
-                uint8_t px[2] = {0};
-                f.read(px, 2);
-                col = (uint16_t)px[0] | ((uint16_t)px[1] << 8);
-            }
-            d.drawPixel(startX + dx, startY + dy, col);
-        }
+        core::img::bmpSampleRow(f, dataOffset + (uint32_t)fileRow * rowStride, bpp, bmpW,
+                                pushW, (uint32_t)scale, 1, line);
+        core::img::pushNative565(d, startX, startY + dy, pushW, 1, line);
         if ((dy & 15) == 0) {
             pumpOS();
         }
@@ -321,6 +298,8 @@ static bool renderJpgFile(File& f, int boxX, int boxY, int maxW, int maxH, int& 
     ctx.maxH = maxH;
     ctx.drawX = boxX;
     ctx.drawY = boxY;
+    ctx.boxX = boxX;
+    ctx.boxY = boxY;
 
     JDEC jdec;
     JRESULT res = jd_prepare(&jdec, jpegInFunc, work, WORK_SZ, &ctx);
@@ -524,7 +503,83 @@ static int sys_beep(lua_State* L) {
     LUA_CHECK_HEAP(L, 0);
     uint16_t freq = (uint16_t)luaL_optinteger(L, 1, 1000);
     uint16_t dur  = (uint16_t)luaL_optinteger(L, 2, 20);
-    hal::playTone(freq, dur);
+    // Respect the system "Touch Audio" mute switch (documented behaviour; apps used to
+    // keep beeping after the user muted the device in Settings)
+    if (Config::getInstance().isSoundEnabled()) {
+        hal::playTone(freq, dur);
+    }
+    return 0;
+}
+
+// ---- Additional drawing primitives (thin TFT_eSPI wrappers) ----
+static int gui_drawCircle(lua_State* L) {
+    tft().drawCircle((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+                     (int)luaL_checkinteger(L, 3), (uint16_t)luaL_checkinteger(L, 4));
+    return 0;
+}
+static int gui_fillRoundRect(lua_State* L) {
+    tft().fillRoundRect((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+                        (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+                        (int)luaL_checkinteger(L, 5), (uint16_t)luaL_checkinteger(L, 6));
+    return 0;
+}
+static int gui_drawRoundRect(lua_State* L) {
+    tft().drawRoundRect((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+                        (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+                        (int)luaL_checkinteger(L, 5), (uint16_t)luaL_checkinteger(L, 6));
+    return 0;
+}
+static int gui_fillTriangle(lua_State* L) {
+    tft().fillTriangle((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+                       (int)luaL_checkinteger(L, 3), (int)luaL_checkinteger(L, 4),
+                       (int)luaL_checkinteger(L, 5), (int)luaL_checkinteger(L, 6),
+                       (uint16_t)luaL_checkinteger(L, 7));
+    return 0;
+}
+static int gui_drawFastVLine(lua_State* L) {
+    tft().drawFastVLine((int)luaL_checkinteger(L, 1), (int)luaL_checkinteger(L, 2),
+                        (int)luaL_checkinteger(L, 3), (uint16_t)luaL_checkinteger(L, 4));
+    return 0;
+}
+// gui.textWidth(text [, font]) -> pixel width, for centering / right-aligning labels
+static int gui_textWidth(lua_State* L) {
+    const char* s = luaL_checkstring(L, 1);
+    int font = (int)luaL_optinteger(L, 2, 1);
+    if (font != 1 && font != 2 && font != 4) font = 2;
+    lua_pushinteger(L, tft().textWidth(s, font));
+    return 1;
+}
+// gui.color(r, g, b) -> RGB565 integer
+static int gui_color(lua_State* L) {
+    int r = (int)luaL_checkinteger(L, 1), g = (int)luaL_checkinteger(L, 2), b = (int)luaL_checkinteger(L, 3);
+    lua_pushinteger(L, tft().color565((uint8_t)constrain(r, 0, 255), (uint8_t)constrain(g, 0, 255),
+                                      (uint8_t)constrain(b, 0, 255)));
+    return 1;
+}
+
+// sys.millis() -> milliseconds since boot (frame timing / animations)
+static int sys_millis(lua_State* L) {
+    lua_pushinteger(L, (lua_Integer)millis());
+    return 1;
+}
+// sys.getVersion() -> CYDOS_VERSION_TAG (e.g. "v1.0.3"), CYDOS_FULL_NAME
+static int sys_getVersion(lua_State* L) {
+    lua_pushstring(L, CYDOS_VERSION_TAG);
+    lua_pushstring(L, CYDOS_FULL_NAME);
+    return 2;
+}
+// sys.isSoundEnabled() -> bool (apps can skip their own audio when muted)
+static int sys_isSoundEnabled(lua_State* L) {
+    lua_pushboolean(L, Config::getInstance().isSoundEnabled());
+    return 1;
+}
+// sys.toast(message [, duration_ms]) -> shows the system toast pill
+static int sys_toast(lua_State* L) {
+    const char* msg = luaL_checkstring(L, 1);
+    int dur = (int)luaL_optinteger(L, 2, 1500);
+    if (dur < 300) dur = 300;
+    if (dur > 10000) dur = 10000;
+    ui::UIManager::showToast(msg, (uint16_t)dur);
     return 0;
 }
 static int sys_getHeap(lua_State* L)  {
@@ -922,6 +977,22 @@ static int file_exists(lua_State* L) {
     return 1;
 }
 
+// file.append(path, content) -> bool (logs, high scores, notes without rewriting the file)
+static int file_append(lua_State* L) {
+    LUA_CHECK_HEAP(L, 512);
+    const char* path = safeCheckString(L, 1);
+    const char* content = safeCheckString(L, 2);
+    lua_pushboolean(L, StorageHAL::appendFile(path, content));
+    return 1;
+}
+
+// file.size(path) -> bytes (0 if missing)
+static int file_size(lua_State* L) {
+    const char* path = safeCheckString(L, 1);
+    lua_pushinteger(L, (lua_Integer)StorageHAL::getFileSize(path));
+    return 1;
+}
+
 static void collectImagesFromDir(const char* dirPath, std::vector<String>& outPaths) {
     if (!core::MemoryGuard::ensureHeapFloor(1024)) return;
     std::vector<String> list;
@@ -1135,6 +1206,64 @@ static int wifi_scan(lua_State* L) {
 static constexpr int LUA_HTTP_MAX_STRING_SIZE = 16384; // 16 KB cap to protect Lua SRAM
 static constexpr int LUA_HTTP_DEFAULT_TIMEOUT = 4000;  // 4s max blocking timeout
 
+// Bounded String sink for HTTPClient::writeToStream(). HTTPClient::getString() reads a
+// chunked (no Content-Length) body without any limit and could exhaust the heap; this
+// sink stops accepting data at the cap so the transfer aborts cleanly instead.
+class BoundedStringSink : public Stream {
+public:
+    BoundedStringSink(String& out, size_t cap) : m_out(out), m_cap(cap) {}
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    size_t write(const uint8_t* buf, size_t len) override {
+        if (m_out.length() + len > m_cap) { m_overflow = true; return 0; }
+        return m_out.concat((const char*)buf, len) ? len : 0;
+    }
+    bool overflowed() const { return m_overflow; }
+private:
+    String& m_out;
+    size_t  m_cap;
+    bool    m_overflow = false;
+};
+
+// File sink that keeps the OS responsive (touch / power button / abort) during
+// http.download(). writeToStream() also decodes chunked transfer encoding, which the old
+// raw-socket copy loop wrote straight into the file as garbage chunk headers.
+class PumpingFileSink : public Stream {
+public:
+    explicit PumpingFileSink(File& f) : m_file(f) {}
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override { m_file.flush(); }
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    size_t write(const uint8_t* buf, size_t len) override {
+        pumpOS();
+        if (s_abort) return 0;
+        return m_file.write(buf, len);
+    }
+private:
+    File& m_file;
+};
+
+static int readBodyBounded(HTTPClient& http, String& payload, bool& tooLarge) {
+    int len = http.getSize();
+    if (len > LUA_HTTP_MAX_STRING_SIZE) {
+        tooLarge = true;
+        return 0;
+    }
+    if (len > 0) payload.reserve((unsigned)len + 1);
+    BoundedStringSink sink(payload, LUA_HTTP_MAX_STRING_SIZE);
+    int rc = http.writeToStream(&sink);
+    if (sink.overflowed()) {
+        tooLarge = true;
+        payload = String();
+    }
+    return rc;
+}
+
 static void applyLuaHeaders(lua_State* L, int idx, HTTPClient& http) {
     if (!lua_istable(L, idx)) return;
     lua_pushnil(L);
@@ -1204,15 +1333,7 @@ static int l_http_request_impl(lua_State* L, const char* method, const char* url
             httpCode = http.sendRequest(method, (uint8_t*)body, bodyLen);
         }
         if (httpCode > 0) {
-            int len = http.getSize();
-            if (len > LUA_HTTP_MAX_STRING_SIZE) {
-                tooLarge = true;
-            } else {
-                payload = http.getString();
-                if ((int)payload.length() > LUA_HTTP_MAX_STRING_SIZE) {
-                    payload = payload.substring(0, LUA_HTTP_MAX_STRING_SIZE);
-                }
-            }
+            readBodyBounded(http, payload, tooLarge);
         } else {
             errStr = http.errorToString(httpCode);
         }
@@ -1244,15 +1365,7 @@ static int l_http_request_impl(lua_State* L, const char* method, const char* url
             httpCode = http.sendRequest(method, (uint8_t*)body, bodyLen);
         }
         if (httpCode > 0) {
-            int len = http.getSize();
-            if (len > LUA_HTTP_MAX_STRING_SIZE) {
-                tooLarge = true;
-            } else {
-                payload = http.getString();
-                if ((int)payload.length() > LUA_HTTP_MAX_STRING_SIZE) {
-                    payload = payload.substring(0, LUA_HTTP_MAX_STRING_SIZE);
-                }
-            }
+            readBodyBounded(http, payload, tooLarge);
         } else {
             errStr = http.errorToString(httpCode);
         }
@@ -1340,46 +1453,39 @@ static int http_download(lua_State* L) {
             StorageHAL::ensureDirectory("/apps");
         }
 
-        File f;
-        if (strncmp(path, "/sd/", 4) == 0) {
-            f = SD.open(path + 3, FILE_WRITE);
-        } else {
-            f = LittleFS.open(path, "w");
-        }
+        // Download into "<dest>.part" and only replace the destination once the whole
+        // body arrived, so a dropped connection never destroys an installed app/file.
+        const bool onSD = (strncmp(path, "/sd/", 4) == 0);
+        fs::FS& fs = onSD ? (fs::FS&)SD : (fs::FS&)LittleFS;
+        const char* fsPath = onSD ? (path + 3) : path;
+        char tmpPath[80];
+        snprintf(tmpPath, sizeof(tmpPath), "%s.part", fsPath);
 
+        File f = fs.open(tmpPath, FILE_WRITE);
         if (!f) {
             http.end();
             outHttpCode = -3;
             return;
         }
 
-        WiFiClient* stream = http.getStreamPtr();
-        uint8_t buff[512];
-        int len = http.getSize();
-        uint32_t lastActivity = millis();
-
-        while ((http.connected() || (stream && stream->available() > 0)) && (len > 0 || len == -1)) {
-            size_t avail = stream ? stream->available() : 0;
-            if (avail) {
-                int toRead = (avail > sizeof(buff)) ? (int)sizeof(buff) : (int)avail;
-                int c = stream->readBytes(buff, toRead);
-                if (c > 0) {
-                    f.write(buff, c);
-                    outTotalBytes += c;
-                    if (len > 0) len -= c;
-                    lastActivity = millis();
-                }
-            } else if (millis() - lastActivity > 5000) {
-                break;
-            }
-            pumpOS();
-            if (s_abort) break;
-            delay(1);
-        }
-
+        int expected = http.getSize();
+        PumpingFileSink sink(f);
+        int rc = http.writeToStream(&sink);   // handles Content-Length and chunked bodies
         f.flush();
         f.close();
         http.end();
+
+        bool complete = (rc > 0) && !s_abort && (expected <= 0 || rc == expected);
+        if (complete) {
+            if (fs.exists(fsPath)) fs.remove(fsPath);
+            complete = fs.rename(tmpPath, fsPath);
+        }
+        if (!complete) {
+            fs.remove(tmpPath);
+            if (outHttpCode == HTTP_CODE_OK) outHttpCode = (rc < 0) ? rc : -5;
+            return;
+        }
+        outTotalBytes = rc;
     };
 
     int totalBytes = 0;
@@ -1486,6 +1592,10 @@ static const luaL_Reg kGuiLib[] = {
     {"drawImage", gui_drawImage}, {"drawBase64", gui_drawBase64},
     {"createSampleImages", gui_createSampleImages},
     {"keyboard", gui_keyboard},
+    {"drawCircle", gui_drawCircle}, {"fillRoundRect", gui_fillRoundRect},
+    {"drawRoundRect", gui_drawRoundRect}, {"fillTriangle", gui_fillTriangle},
+    {"drawFastVLine", gui_drawFastVLine}, {"textWidth", gui_textWidth},
+    {"color", gui_color},
     {nullptr, nullptr}};
 
 static const luaL_Reg kInputLib[] = {{"getTouch", input_getTouch}, {nullptr, nullptr}};
@@ -1503,12 +1613,16 @@ static const luaL_Reg kSysLib[] = {
     {"setLED", sys_setLED}, {"setBrightness", sys_setBrightness},
     {"setOrientation", sys_setOrientation}, {"getOrientation", sys_getOrientation},
     {"getViewport", sys_getViewport}, {"getScreenSize", sys_getScreenSize},
-    {"launch", sys_launch}, {"runScript", sys_runScript}, {nullptr, nullptr}};
+    {"launch", sys_launch}, {"runScript", sys_runScript},
+    {"millis", sys_millis}, {"getVersion", sys_getVersion},
+    {"isSoundEnabled", sys_isSoundEnabled}, {"toast", sys_toast},
+    {nullptr, nullptr}};
 
 static const luaL_Reg kFileLib[] = {
     {"list", file_list}, {"listImages", file_listImages},
     {"read", file_read}, {"write", file_write},
     {"remove", file_remove}, {"exists", file_exists},
+    {"append", file_append}, {"size", file_size},
     {"run", sys_runScript}, {nullptr, nullptr}};
 
 static const luaL_Reg kWifiLib[] = {

@@ -82,6 +82,12 @@ static uint32_t   s_lastValidTouchMs       = 0;
 static uint32_t   s_lastPollMs             = 0;
 static uint32_t   s_lastUpMs               = 0;
 static bool       s_isPhysicallyDown       = false;
+static bool       s_edgeConsumed           = true;  // DOWN/UP edge delivered to pollTouch()?
+static TouchCalibration s_portraitCal      = {      // User (NVS) calibration for rotation 0
+    .minRawX = 240, .maxRawX = 3800, .minRawY = 200, .maxRawY = 3700,
+    .invertX = false, .invertY = false
+};
+static bool       s_portraitCalCustom      = false;
 static uint8_t    s_pendingDownCount       = 0;
 static uint16_t   s_pendingX               = 0;
 static uint16_t   s_pendingY               = 0;
@@ -190,8 +196,10 @@ static void updateStateMachine() {
     }
     s_lastPollMs = now;
 
-    // Single-shot state cleanup:
-    if (s_currentState == TouchState::UP) {
+    // Single-shot state cleanup. DOWN/UP edges are latched until pollTouch() has
+    // delivered them: other callers (getTouchState(), getTouch()) also tick this
+    // state machine and used to swallow taps when they won the 8 ms poll slot.
+    if (s_currentState == TouchState::UP && s_edgeConsumed) {
         s_currentState = TouchState::NONE;
     }
 
@@ -241,6 +249,7 @@ static void updateStateMachine() {
 
             s_isPhysicallyDown = true;
             s_currentState = TouchState::DOWN;
+            s_edgeConsumed = false;
             s_downX = screenX;
             s_downY = screenY;
             s_lastX = screenX;
@@ -257,12 +266,14 @@ static void updateStateMachine() {
             s_lastRawY = ry;
             s_lastPressure = (uint16_t)rz;
 
+            // Keep an undelivered DOWN edge visible until pollTouch() consumes it
+            bool canPromote = (s_currentState != TouchState::DOWN) || s_edgeConsumed;
             if (jumpX >= MOVE_HYSTERESIS_PX || jumpY >= MOVE_HYSTERESIS_PX) {
-                s_currentState = TouchState::MOVE;
+                if (canPromote) s_currentState = TouchState::MOVE;
                 s_lastX = (uint16_t)(((uint32_t)s_lastX * 2 + (uint32_t)screenX) / 3);
                 s_lastY = (uint16_t)(((uint32_t)s_lastY * 2 + (uint32_t)screenY) / 3);
             } else {
-                if (s_currentState == TouchState::DOWN) {
+                if (s_currentState == TouchState::DOWN && canPromote) {
                     s_currentState = TouchState::MOVE;
                 }
             }
@@ -273,9 +284,10 @@ static void updateStateMachine() {
             if (now - s_lastValidTouchMs >= RELEASE_DEBOUNCE_MS) {
                 s_isPhysicallyDown = false;
                 s_currentState = TouchState::UP;
+                s_edgeConsumed = false;
                 s_lastUpMs = now;
             }
-        } else {
+        } else if (s_currentState != TouchState::UP) {
             s_currentState = TouchState::NONE;
         }
     }
@@ -315,6 +327,7 @@ void initTouch() {
 
 bool getTouch(uint16_t &x, uint16_t &y) {
     updateStateMachine();
+    s_edgeConsumed = true; // level-triggered reader: edges need no latching
     if (s_isPhysicallyDown) {
         x = s_lastX;
         y = s_lastY;
@@ -325,7 +338,15 @@ bool getTouch(uint16_t &x, uint16_t &y) {
 
 bool pollTouch(TouchEvent &event) {
     updateStateMachine();
-    event.state       = s_currentState;
+    // Deliver each DOWN / UP edge exactly once. Between 8 ms ticks the state used
+    // to repeat, so a single tap could reach handlers as two DOWN events.
+    TouchState st = s_currentState;
+    if (s_edgeConsumed) {
+        if (st == TouchState::DOWN)    st = TouchState::MOVE;
+        else if (st == TouchState::UP) st = TouchState::NONE;
+    }
+    s_edgeConsumed = true;
+    event.state       = st;
     event.x           = s_lastX;
     event.y           = s_lastY;
     event.rawX        = s_lastRawX;
@@ -333,7 +354,7 @@ bool pollTouch(TouchEvent &event) {
     event.pressure    = s_lastPressure;
     event.timestampMs = s_lastValidTouchMs;
 
-    return (s_currentState != TouchState::NONE);
+    return (st != TouchState::NONE);
 }
 
 TouchState getTouchState() {
@@ -357,6 +378,12 @@ bool getRawTouch(int16_t &rawX, int16_t &rawY, uint16_t &pressure) {
 
 void setTouchCalibration(const TouchCalibration &cal) {
     s_calibration = cal;
+    if (s_rotation == 0) {
+        // Remember the user's portrait calibration so switching to a landscape app and
+        // back no longer silently reverts the touchscreen to factory defaults.
+        s_portraitCal = cal;
+        s_portraitCalCustom = true;
+    }
 }
 
 TouchCalibration getTouchCalibration() {
@@ -367,20 +394,29 @@ void setTouchRotation(uint8_t rotation) {
     s_rotation = rotation % 4;
     if (s_rotation == 1 || s_rotation == 3) {
         // Landscape calibration (320x240)
-        s_calibration.minRawX = 200;
-        s_calibration.maxRawX = 3700;
-        s_calibration.minRawY = 240;
-        s_calibration.maxRawY = 3800;
+        if (s_portraitCalCustom) {
+            // Derive from the user's portrait calibration: landscape X uses the raw
+            // axis portrait Y is calibrated on; landscape Y is the inverted portrait X axis.
+            s_calibration.minRawX = s_portraitCal.minRawY;
+            s_calibration.maxRawX = s_portraitCal.maxRawY;
+            s_calibration.minRawY = (uint16_t)(4095 - s_portraitCal.maxRawX);
+            s_calibration.maxRawY = (uint16_t)(4095 - s_portraitCal.minRawX);
+        } else {
+            s_calibration.minRawX = 200;
+            s_calibration.maxRawX = 3700;
+            s_calibration.minRawY = 240;
+            s_calibration.maxRawY = 3800;
+        }
+        s_calibration.invertX = false;
+        s_calibration.invertY = false;
     } else {
-        // Portrait calibration (240x320)
-        s_calibration.minRawX = 240;
-        s_calibration.maxRawX = 3800;
-        s_calibration.minRawY = 200;
-        s_calibration.maxRawY = 3700;
+        // Portrait calibration (240x320): restore user calibration (or factory defaults)
+        s_calibration = s_portraitCal;
     }
     s_isPhysicallyDown = false;
     s_pendingDownCount = 0;
     s_currentState = TouchState::NONE;
+    s_edgeConsumed = true;
     LOG_INFO("TOUCH", "Touch rotation switched to %u (%s)", s_rotation,
              (s_rotation == 1 || s_rotation == 3) ? "Landscape" : "Portrait");
 }

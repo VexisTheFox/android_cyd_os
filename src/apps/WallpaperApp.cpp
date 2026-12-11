@@ -6,6 +6,7 @@
 #include "WallpaperApp.h"
 #include "core/Logger.h"
 #include "core/MemoryGuard.h"
+#include "core/ImageCodec.h"
 #include "hal/BoardHAL.h"
 #include "hal/DisplayHAL.h"
 #include "hal/StorageHAL.h"
@@ -46,6 +47,8 @@ struct WpJpegCtx {
     File    file;
     int16_t drawX;
     int16_t drawY;
+    int16_t boxX;
+    int16_t boxY;
     int16_t maxW;
     int16_t maxH;
 };
@@ -64,26 +67,10 @@ static UINT wpJpegIn(JDEC* jd, BYTE* buff, UINT nbyte) {
 static UINT wpJpegOut(JDEC* jd, void* bitmap, JRECT* rect) {
     WpJpegCtx* ctx = (WpJpegCtx*)jd->device;
     if (!ctx || !bitmap || !rect) return 0;
-    TFT_eSPI& d = hal::getDisplay();
-    uint8_t* src = (uint8_t*)bitmap;
     int w = (int)(rect->right - rect->left + 1);
     int h = (int)(rect->bottom - rect->top + 1);
-
-    for (int ry = 0; ry < h; ry++) {
-        int py = ctx->drawY + (int)rect->top + ry;
-        if (py < ctx->drawY || py >= ctx->drawY + ctx->maxH) {
-            src += w * 3;
-            continue;
-        }
-        for (int rx = 0; rx < w; rx++) {
-            int px = ctx->drawX + (int)rect->left + rx;
-            uint8_t r = src[0], g = src[1], b = src[2];
-            src += 3;
-            if (px >= ctx->drawX && px < ctx->drawX + ctx->maxW) {
-                d.drawPixel(px, py, d.color565(r, g, b));
-            }
-        }
-    }
+    core::img::jpegDrawBlock(hal::getDisplay(), (const uint8_t*)bitmap, (int)rect->left, (int)rect->top,
+                             w, h, ctx->drawX, ctx->drawY, ctx->boxX, ctx->boxY, ctx->maxW, ctx->maxH);
     return 1;
 }
 
@@ -103,43 +90,20 @@ static bool renderWallpaperBmp(File& f, int boxX, int boxY, int maxW, int maxH) 
     uint32_t rowStride = ((bmpW * bpp + 31) / 32) * 4;
     TFT_eSPI& d = hal::getDisplay();
 
-    // Scale to fill maxW x maxH using fast row buffer if bmpW <= 240
-    uint8_t rowBuf[360]; // supports up to 120px * 3 bytes directly in one read
+    // Stretch to fill maxW x maxH. Each output row is sampled through a buffered
+    // sequential read (no per-pixel seek) and pushed in one transaction. Pixels are
+    // native RGB565, so pushNative565() enables byte swapping (the old direct
+    // pushImage() call showed custom wallpapers with byte-swapped colours).
     uint16_t line565[240];
+    int limitW = (maxW <= 240) ? maxW : 240;
 
     for (int dy = 0; dy < maxH; dy++) {
         int srcY = (dy * bmpH) / maxH;
         int fileRow = topDown ? srcY : (bmpH - 1 - srcY);
         uint32_t rowFilePos = dataOffset + (uint32_t)fileRow * rowStride;
-
-        if (bmpW <= 120 && bpp == 24 && maxW <= 240) {
-            f.seek(rowFilePos);
-            f.read(rowBuf, bmpW * 3);
-            for (int dx = 0; dx < maxW; dx++) {
-                int srcX = (dx * bmpW) / maxW;
-                uint8_t* p = &rowBuf[srcX * 3];
-                line565[dx] = d.color565(p[2], p[1], p[0]);
-            }
-            d.pushImage(boxX, boxY + dy, maxW, 1, line565);
-        } else {
-            int limitW = (maxW <= 240) ? maxW : 240;
-            for (int dx = 0; dx < limitW; dx++) {
-                int srcX = (dx * bmpW) / limitW;
-                f.seek(rowFilePos + (uint32_t)srcX * (bpp / 8));
-                uint16_t col = 0;
-                if (bpp == 24 || bpp == 32) {
-                    uint8_t px[4] = {0};
-                    f.read(px, bpp / 8);
-                    col = d.color565(px[2], px[1], px[0]);
-                } else {
-                    uint8_t px[2] = {0};
-                    f.read(px, 2);
-                    col = (uint16_t)px[0] | ((uint16_t)px[1] << 8);
-                }
-                line565[dx] = col;
-            }
-            d.pushImage(boxX, boxY + dy, limitW, 1, line565);
-        }
+        core::img::bmpSampleRow(f, rowFilePos, bpp, bmpW, limitW,
+                                (uint32_t)bmpW, (uint32_t)limitW, line565);
+        core::img::pushNative565(d, boxX, boxY + dy, limitW, 1, line565);
     }
     return true;
 }
@@ -153,6 +117,8 @@ static bool renderWallpaperJpg(File& f, int boxX, int boxY, int maxW, int maxH) 
     ctx.file  = f;
     ctx.drawX = boxX;
     ctx.drawY = boxY;
+    ctx.boxX  = boxX;
+    ctx.boxY  = boxY;
     ctx.maxW  = maxW;
     ctx.maxH  = maxH;
 

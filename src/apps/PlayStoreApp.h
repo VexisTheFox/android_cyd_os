@@ -50,6 +50,9 @@ public:
 
     void onCreate() override;
     void onResume() override;
+    void onRedrawRequest() override {
+        m_needsFullRedraw = true; m_needsListRedraw = true; m_needsFooterRedraw = true;
+    }
     void onUpdate() override;
     void onRender(TFT_eSPI &display, int vx, int vy, int vw, int vh) override;
     void onTouch(uint16_t x, uint16_t y, bool pressed) override;

@@ -108,6 +108,11 @@ bool Config::load() {
 }
 
 bool Config::save() {
+    // Nothing changed since the last load/save: skip ~21 NVS writes + commits
+    // (Settings::onPause, power-off and restart all call save() unconditionally).
+    if (!m_dirty) {
+        return true;
+    }
     Preferences prefs;
     if (!prefs.begin(CONFIG_NVS_NAMESPACE, false)) {
         return false;
@@ -149,6 +154,7 @@ void Config::resetDefaults() {
         prefs.clear();
         prefs.end();
     }
+    m_dirty = true; // force the defaults to be persisted
     save();
 }
 

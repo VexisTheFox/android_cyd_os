@@ -45,6 +45,7 @@ static bool s_powerMenuOpen                = false;
 static bool s_updateCheckedThisBoot        = false;
 static uint32_t s_homeReadyMs              = 0;
 static bool s_updatePopupOpen              = false;
+static bool s_pendingDaemonRestart         = false;
 static char s_updateAvailableTag[24]       = {0};
 uint32_t  UIManager::s_bootStartTime       = 0;
 uint32_t  UIManager::s_lastStatusUpdate    = 0;
@@ -241,11 +242,9 @@ void UIManager::unlockScreen() {
         return;
     }
 
-    // Force full redraw of underlying C++ app or Home Launcher
+    // Force full redraw of underlying C++ app or Home Launcher (render(true) asks the
+    // active app for a full repaint without resetting its page/scroll state)
     hal::getDisplay().fillScreen(TFT_BLACK);
-    if (s_state == UIState::ACTIVE_APP && s_activeApp) {
-        s_activeApp->onResume();
-    }
     render(true);
 }
 
@@ -683,6 +682,27 @@ static void shutdownServicesAndDeepSleep() {
     esp_deep_sleep_start();
 }
 
+void UIManager::restartUiDaemon() {
+    s_pendingDaemonRestart = false;
+    if (s_state == UIState::ACTIVE_APP) {
+        exitToHome();
+    }
+    core::AppRegistry::gc();
+    if (s_retiredApp) {
+        delete s_retiredApp;
+        s_retiredApp = nullptr;
+    }
+    core::AppRegistry::rescan();
+    LauncherView::init();
+    if (s_statusBarInstance) s_statusBarInstance->render(true);
+    if (s_navBarInstance) {
+        s_navBarInstance->clearPressedState();
+        s_navBarInstance->render(true);
+    }
+    render(true);
+    showToast("UI Daemon Restarted!", 1600);
+}
+
 void UIManager::checkPowerAndSleep() {
     uint32_t now = millis();
 
@@ -834,6 +854,15 @@ void UIManager::pump() {
             s_statusBarInstance->render(false);
         }
     }
+
+    // Expire toasts drawn over a running Lua script and let the script repaint
+    if (s_toastHideTime > 0 && (int32_t)(now - s_toastHideTime) >= 0) {
+        s_toastHideTime = 0;
+        s_toastMsg[0] = '\0';
+        if (s_state == UIState::ACTIVE_APP && core::DynamicScriptApp::isScriptRunning()) {
+            core::DynamicScriptApp::notifyScreenWake();
+        }
+    }
 }
 
 void UIManager::handleNavAction(NavAction action) {
@@ -948,21 +977,15 @@ void UIManager::routeTouchEvents() {
                     s_powerMenuOpen = false;
                     hal::beep(45);
                     if (core::DynamicScriptApp::isScriptRunning()) {
+                        // We are inside the Lua VM's hook (pump()). Tearing the app down
+                        // here would free the DynamicScriptApp while runScript() is still
+                        // on the stack (use-after-free). Abort the VM and finish the
+                        // restart from update() once the script has unwound.
                         core::DynamicScriptApp::requestAbort();
+                        s_pendingDaemonRestart = true;
+                        return;
                     }
-                    if (s_state == UIState::ACTIVE_APP) {
-                        exitToHome();
-                    }
-                    core::AppRegistry::gc();
-                    core::AppRegistry::rescan();
-                    LauncherView::init();
-                    if (s_statusBarInstance) s_statusBarInstance->render(true);
-                    if (s_navBarInstance) {
-                        s_navBarInstance->clearPressedState();
-                        s_navBarInstance->render(true);
-                    }
-                    render(true);
-                    showToast("UI Daemon Restarted!", 1600);
+                    restartUiDaemon();
                     return;
                 }
                 if (event.y >= 130 && event.y <= 174) {
@@ -1238,8 +1261,14 @@ void UIManager::render(bool forceFullRedraw) {
             }
             if (s_powerMenuOpen || s_updatePopupOpen) break;
             if (s_activeApp) {
-                if (forceFullRedraw && !core::DynamicScriptApp::isScriptRunning()) {
-                    s_activeApp->onResume();
+                if (forceFullRedraw) {
+                    if (core::DynamicScriptApp::isScriptRunning()) {
+                        // Blocking Lua script owns the viewport: ask it to repaint via its
+                        // global onResume()/render() hook (e.g. after a popup closes).
+                        core::DynamicScriptApp::notifyScreenWake();
+                    } else {
+                        s_activeApp->onRedrawRequest();
+                    }
                 }
                 int16_t vpW = tft.width();
                 int16_t vpH = tft.height() - STATUS_BAR_HEIGHT - NAV_BAR_HEIGHT;
@@ -1253,7 +1282,7 @@ void UIManager::render(bool forceFullRedraw) {
     }
 
     if (s_toastHideTime > 0) {
-        if (millis() < s_toastHideTime) {
+        if ((int32_t)(millis() - s_toastHideTime) < 0) {
             drawToast();
         } else {
             s_toastHideTime = 0;
@@ -1270,6 +1299,11 @@ void UIManager::update() {
 
     // 1. Process Touch Events & Navigation Overrides
     routeTouchEvents();
+
+    // Deferred "Restart UI Daemon" requested while a Lua script was running
+    if (s_pendingDaemonRestart && !core::DynamicScriptApp::isScriptRunning()) {
+        restartUiDaemon();
+    }
 
     // If display is asleep, skip UI rendering
     if (s_screenAsleep) {
@@ -1366,8 +1400,8 @@ void UIManager::update() {
         }
     }
 
-    // 3. Dismiss expired toast overlays
-    if (s_toastHideTime > 0 && now >= s_toastHideTime) {
+    // 3. Dismiss expired toast overlays (wrap-safe millis() comparison)
+    if (s_toastHideTime > 0 && (int32_t)(millis() - s_toastHideTime) >= 0) {
         s_toastHideTime = 0;
         s_toastMsg[0] = '\0';
         render(true);

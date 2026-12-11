@@ -45,6 +45,7 @@ public:
     const char* getPath() const { return m_path; }
 
     void onResume() override;
+    void onRedrawRequest() override { m_finalDrawn = false; }
     void onUpdate() override;
     void onRender(TFT_eSPI &display, int vx, int vy, int vw, int vh) override;
     void onTouch(uint16_t x, uint16_t y, bool pressed) override;
@@ -68,6 +69,7 @@ struct AppDescriptor {
     uint16_t iconBgColor;
     uint16_t iconFgColor;
     bool isDynamic;
+    int8_t customIcon;   ///< Cached "-- @icon_b64" probe: -1 unknown, 0 none, 1 present
 };
 
 /**
@@ -120,6 +122,9 @@ public:
     static App* getActiveApp();
     static int getActiveAppIndex();
     static int findAppIndex(const char* nameOrId);
+    /// Remember whether app @p index has a custom script icon (avoids re-reading the
+    /// .lua header from flash on every Home Screen redraw).
+    static void setCustomIconState(size_t index, bool hasIcon);
 
     // -------------------------------------------------------------
     // Lifecycle Switching APIs

@@ -139,14 +139,18 @@ void Logger::log(LogLevel level, const char* component, const char* fmt, ...) {
         s_earlyBuffer[0] = '\0';
     }
 
-    rotateFlashLogIfNeeded();
-
-    // Append to /kernel.log in LittleFS flash
+    // Append to /kernel.log in LittleFS flash. The size is read from the already-open
+    // append handle, so rotation is only attempted when actually needed (previously every
+    // log line did exists() + open/close for the size check before the append).
+    size_t flashLogSize = 0;
     File f = LittleFS.open(FLASH_LOG_PATH, "a");
     if (f) {
         f.write((const uint8_t*)lineBuf, (size_t)lineLen);
-        f.flush();
+        flashLogSize = f.size();
         f.close();
+    }
+    if (flashLogSize > MAX_LOG_BYTES) {
+        rotateFlashLogIfNeeded();
     }
 
     // If MicroSD card is mounted, also append directly to /sd/kernel.log

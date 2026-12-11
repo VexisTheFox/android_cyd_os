@@ -586,37 +586,33 @@ static bool streamHttpToFile(HTTPClient& http, const char* destPath) {
     }
 
     StorageHAL::ensureDirectory("/apps");
-    File f = LittleFS.open(destPath, "w");
+
+    // Stage into "<dest>.part": a failed/partial download must not clobber the working
+    // catalog cache or an installed app. writeToStream() also decodes chunked bodies,
+    // which the old raw socket copy wrote into the file verbatim (corrupting it).
+    char tmpPath[80];
+    snprintf(tmpPath, sizeof(tmpPath), "%s.part", destPath);
+    File f = LittleFS.open(tmpPath, "w");
     if (!f) {
         http.end();
         return false;
     }
 
-    WiFiClient* stream = http.getStreamPtr();
-    uint8_t buff[256];
-    int total = 0;
-    int len = http.getSize();
-    uint32_t lastAct = millis();
-
-    while ((http.connected() || (stream && stream->available() > 0)) && (len > 0 || len == -1)) {
-        size_t avail = stream ? stream->available() : 0;
-        if (avail) {
-            int c = stream->readBytes(buff, (avail > sizeof(buff)) ? sizeof(buff) : avail);
-            if (c > 0) {
-                f.write(buff, c);
-                total += c;
-                if (len > 0) len -= c;
-                lastAct = millis();
-            }
-        } else if (millis() - lastAct > 4500) {
-            break;
-        }
-        delay(1);
-    }
+    int expected = http.getSize();
+    int total = http.writeToStream(&f);
     f.flush();
     f.close();
     http.end();
-    return (total > 16);
+
+    bool ok = (total > 16) && (expected <= 0 || total == expected);
+    if (ok) {
+        if (LittleFS.exists(destPath)) LittleFS.remove(destPath);
+        ok = LittleFS.rename(tmpPath, destPath);
+    }
+    if (!ok) {
+        LittleFS.remove(tmpPath);
+    }
+    return ok;
 }
 
 bool PlayStoreApp::downloadUrlToPath(const char* url, const char* destPath) {

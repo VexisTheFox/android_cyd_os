@@ -168,18 +168,17 @@ void StorageHAL::writeProgmemFile(const char* path, const char* progmemData) {
 
     size_t totalLen = strlen_P(progmemData);
     size_t written = 0;
-    const size_t CHUNK_SIZE = 256;
-    char buffer[CHUNK_SIZE + 1];
+    const size_t CHUNK_SIZE = 512;
 
     while (written < totalLen) {
         size_t toWrite = totalLen - written;
         if (toWrite > CHUNK_SIZE) {
             toWrite = CHUNK_SIZE;
         }
-        strncpy_P(buffer, progmemData + written, toWrite);
-        buffer[toWrite] = '\0';
-
-        size_t bytesWritten = f.write((const uint8_t*)buffer, toWrite);
+        // Bounce through RAM: the source lives in memory-mapped flash
+        uint8_t buffer[CHUNK_SIZE];
+        memcpy_P(buffer, progmemData + written, toWrite);
+        size_t bytesWritten = f.write(buffer, toWrite);
         if (bytesWritten != toWrite) {
             Serial.printf("[StorageHAL] ERROR: Write mismatch on %s! Expected %u, wrote %u\n",
                           path, (unsigned int)toWrite, (unsigned int)bytesWritten);
@@ -213,10 +212,19 @@ void StorageHAL::provisionDefaultApps() {
             if (!existing || existing.size() != progmemLen) {
                 needsProvision = true;
             } else {
-                // Verify content matches PROGMEM
-                String cur = existing.readString();
-                if (memcmp_P(cur.c_str(), data, progmemLen) != 0) {
-                    needsProvision = true;
+                // Verify content matches PROGMEM in small chunks (no full-file String copy
+                // on the heap for every bundled app on every boot)
+                char chunk[256];
+                size_t off = 0;
+                while (off < progmemLen) {
+                    size_t want = progmemLen - off;
+                    if (want > sizeof(chunk)) want = sizeof(chunk);
+                    size_t got = existing.read((uint8_t*)chunk, want);
+                    if (got != want || memcmp_P(chunk, data + off, want) != 0) {
+                        needsProvision = true;
+                        break;
+                    }
+                    off += want;
                 }
             }
             if (existing) existing.close();
@@ -284,20 +292,29 @@ bool StorageHAL::readFile(const char* path, String &outContent) {
         Serial.printf("[StorageHAL] WARNING: File %s exceeds 64KB read buffer safety limit!\n", path);
     }
 
-    // Reserve string buffer to eliminate frequent heap reallocations
-    outContent.reserve(sz + 1);
+    // Reserve the whole buffer up front. If that fails we are out of contiguous heap:
+    // report failure instead of silently returning a truncated file (which used to
+    // surface as bogus Lua syntax errors).
+    if (!outContent.reserve(sz + 1)) {
+        f.close();
+        Serial.printf("[StorageHAL] readFile: cannot reserve %u B for %s\n", (unsigned)sz, path);
+        return false;
+    }
 
-    char chunk[256];
+    char chunk[512];
+    bool ok = true;
     while (f.available()) {
-        size_t bytesRead = f.readBytes(chunk, sizeof(chunk) - 1);
-        if (bytesRead > 0) {
-            chunk[bytesRead] = '\0';
-            outContent += chunk;
+        size_t bytesRead = f.read((uint8_t*)chunk, sizeof(chunk));
+        if (bytesRead == 0) break;
+        // concat(buf, len) keeps binary-safe length (no strlen on the chunk)
+        if (!outContent.concat(chunk, bytesRead)) {
+            ok = false;
+            break;
         }
     }
 
     f.close();
-    return true;
+    return ok;
 }
 
 bool StorageHAL::writeFile(const char* path, const char* content) {

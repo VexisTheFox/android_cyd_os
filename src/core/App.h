@@ -102,6 +102,16 @@ public:
         (void)x; (void)y; (void)pressed;
     }
 
+    /**
+     * @brief Shell asks the app to repaint its whole viewport (toast dismissed,
+     *        popup closed, screen woken). Must NOT reset app state (scroll, page,
+     *        pending confirmations). Default falls back to onResume() for apps
+     *        whose onResume() is a cheap redraw flag.
+     */
+    virtual void onRedrawRequest() {
+        onResume();
+    }
+
     virtual void onPause() {
         m_state = AppState::PAUSED;
     }

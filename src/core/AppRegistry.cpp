@@ -139,6 +139,13 @@ void AppRegistry::registerApp(App* app, const char* id, const char* name, const 
     desc.iconBgColor = iconBgColor;
     desc.iconFgColor = iconFgColor;
     desc.isDynamic = isDynamic;
+    desc.customIcon = (desc.path[0] != '\0') ? -1 : 0;
+}
+
+void AppRegistry::setCustomIconState(size_t index, bool hasIcon) {
+    if (index < s_appCount) {
+        s_apps[index].customIcon = hasIcon ? 1 : 0;
+    }
 }
 
 void AppRegistry::scanFilesystemApps(StorageHAL* storage) {
@@ -205,7 +212,10 @@ void AppRegistry::scanFilesystemApps(StorageHAL* storage) {
         // Assign distinct color palette & check Lua script header (-- @name, -- @bg)
         uint16_t bgColor = 0x04D3; // Installed Local App Teal
         char customName[24] = {0};
-        LuaIconCodec::parseScriptHeader(cstr, customName, sizeof(customName), &bgColor, nullptr, 0);
+        char iconB64[360] = {0};
+        LuaIconCodec::parseScriptHeader(cstr, customName, sizeof(customName), &bgColor,
+                                        iconB64, sizeof(iconB64));
+        const int8_t iconState = (strlen(iconB64) >= 40) ? 1 : 0;
 
         const char* displayName = (customName[0] != '\0') ? customName : capName;
         if (strcasecmp(baseName.c_str(), "gallery") == 0) bgColor = 0xD8A7;
@@ -225,6 +235,7 @@ void AppRegistry::scanFilesystemApps(StorageHAL* storage) {
                 strncpy(s_apps[j].name, displayName, sizeof(s_apps[j].name) - 1);
                 s_apps[j].name[sizeof(s_apps[j].name) - 1] = '\0';
                 s_apps[j].iconBgColor = bgColor;
+                s_apps[j].customIcon = iconState; // refreshed from the header just read
                 exists = true;
                 break;
             }
@@ -234,7 +245,11 @@ void AppRegistry::scanFilesystemApps(StorageHAL* storage) {
         if (s_appCount >= MAX_REGISTERED_APPS) break;
 
         // Register descriptor lazily (app = nullptr until launched!)
+        size_t before = s_appCount;
         registerApp(nullptr, baseName.c_str(), displayName, "ICON_LUA", bgColor, TFT_WHITE, cstr, true);
+        if (s_appCount > before) {
+            s_apps[s_appCount - 1].customIcon = iconState;
+        }
     }
 }
 

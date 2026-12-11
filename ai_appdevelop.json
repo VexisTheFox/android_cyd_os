@@ -135,7 +135,14 @@
         "gui.drawImage(path, x, y [, maxW, maxH])": "Decode and render a `.bmp` (16/24/32-bit) or `.jpg`/`.jpeg` image from LittleFS or `/sd/`. Returns `ok (bool), width (int), height (int)`.",
         "gui.drawBase64(b64_str, x, y [, fgColor, scale])": "Render a Base64-encoded 16x16 icon at top-left (x, y). `scale` defaults to 2 (32x32 px). Returns `ok (bool)`.",
         "gui.createSampleImages()": "Generates sample BMP images in `/pictures` and `/sd/pictures`. Returns `count (int)`.",
-        "gui.keyboard([title, initialText])": "Opens the full-screen Landscape QWERTY Keyboard modal and returns the entered `string` on DONE, or `nil` on Cancel. IMPORTANT: Call your `renderFull()` immediately after `gui.keyboard()` returns to repaint your viewport!"
+        "gui.keyboard([title, initialText])": "Opens the full-screen Landscape QWERTY Keyboard modal and returns the entered `string` on DONE, or `nil` on Cancel. IMPORTANT: Call your `renderFull()` immediately after `gui.keyboard()` returns to repaint your viewport!",
+        "gui.drawCircle(x, y, radius, color)": "Draw 1px circle outline centered at (x, y).",
+        "gui.fillRoundRect(x, y, w, h, radius, color)": "Fill rounded rectangle.",
+        "gui.drawRoundRect(x, y, w, h, radius, color)": "Draw 1px rounded rectangle border.",
+        "gui.fillTriangle(x1, y1, x2, y2, x3, y3, color)": "Fill triangle.",
+        "gui.drawFastVLine(x, y, h, color)": "Fast vertical 1px line of height `h`.",
+        "gui.textWidth(text [, font])": "Returns pixel width of `text` in `font` (1, 2 or 4; default 1). Use to center or right-align labels.",
+        "gui.color(r, g, b)": "Converts 0..255 RGB to a 16-bit RGB565 color integer."
       }
     },
     "input": {
@@ -152,7 +159,11 @@
         "sys.getHeap()": "Returns free ESP32 heap memory in bytes (int).",
         "sys.getLdr()": "Returns ambient light sensor ADC reading (0..4095).",
         "sys.getUptime()": "Returns seconds since boot (int).",
-        "sys.getTime()": "Returns `formatted_hhmmss (string), hour (int), min (int), sec (int), synced (bool)`.",
+        "sys.getTime()": "Returns `formatted_hhmmss (string), synced (bool), epoch (int), hour (int), min (int), sec (int), day (int), month (int), year (int)`.",
+        "sys.millis()": "Returns milliseconds since boot (int). Use for frame timing and animations.",
+        "sys.getVersion()": "Returns `version_tag (string), full_name (string)` of the running cydOS (e.g. `'v1.0.3', 'cydOS V1.0.3'`).",
+        "sys.isSoundEnabled()": "Returns `true` if system sound is enabled (sys.beep() is silent when muted).",
+        "sys.toast(message [, duration_ms])": "Shows the system toast pill above the NavBar (300..10000 ms, default 1500). Your global `onResume()` is called to repaint when it disappears.",
         "sys.syncNTP([wait_ms])": "Synchronizes system clock with NTP server over Wi-Fi. Returns `ok (bool), formatted_hhmmss (string)`.",
         "sys.getRegion()": "Returns configured country/timezone summary string (e.g. `'Czechia (UTC+1)'`).",
         "sys.getStorageTotal()": "Returns LittleFS total bytes (int).",
@@ -185,6 +196,8 @@
         "file.write(path, content)": "Writes `content` string to `path` (creates parent dirs automatically). Returns `bool`.",
         "file.remove(path)": "Deletes file at `path`. Returns `bool`.",
         "file.exists(path)": "Returns `true` if file exists.",
+        "file.append(path, content)": "Appends `content` to the end of `path` (creates it if missing). Returns `bool`.",
+        "file.size(path)": "Returns file size in bytes (0 if missing).",
         "file.run(path)": "Alias for `sys.runScript(path)`."
       }
     },

@@ -362,10 +362,15 @@ void LauncherView::drawAppIcon(uint8_t slotIndex, bool pressed) {
         tft.drawRoundRect(iconX, iconY, ICON_SIZE, ICON_SIZE, ICON_RADIUS, 0x4A69);
     }
 
-    // Check if Lua script has a custom Base64 logo (-- @icon_b64 or _APP_ICON_B64)
+    // Check if Lua script has a custom Base64 logo (-- @icon_b64 or _APP_ICON_B64).
+    // The registry caches the probe result so apps without one are never re-read from flash.
     bool drewCustomLogo = false;
-    if (app.subtitle && app.subtitle[0] != '\0') {
+    const core::AppDescriptor* desc = (globalIdx < core::AppRegistry::getAppCount())
+                                      ? core::AppRegistry::getAppInfo(globalIdx) : nullptr;
+    bool mayHaveIcon = desc ? (desc->customIcon != 0) : true;
+    if (mayHaveIcon && app.subtitle && app.subtitle[0] != '\0') {
         drewCustomLogo = core::LuaIconCodec::drawCustomScriptIcon(tft, app.subtitle, cx, cy, app.iconFgColor, 2);
+        if (desc) core::AppRegistry::setCustomIconState(globalIdx, drewCustomLogo);
     }
     if (!drewCustomLogo) {
         drawIconGlyph(app.id, cx, cy, app.iconFgColor);

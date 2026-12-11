@@ -108,6 +108,7 @@ private:
 
     static void routeTouchEvents();
     static void drawToast();
+    static void restartUiDaemon();
 
     // Lock Screen & Power helpers
     static void checkPowerAndSleep();
