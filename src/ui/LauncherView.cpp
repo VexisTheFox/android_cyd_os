@@ -34,6 +34,17 @@ uint8_t           LauncherView::s_currentPage    = 0;
 int16_t           LauncherView::s_touchDownX     = 0;
 int16_t           LauncherView::s_touchDownY     = 0;
 
+// Draw target for all Home Screen painting. Normally the panel itself; during a full
+// redraw it is an off-screen strip sprite whose viewport datum maps absolute screen
+// coordinates into the strip, so the drawing code stays coordinate-identical.
+static TFT_eSPI* s_canvas  = nullptr;
+static int16_t   s_bandTop = 0;
+static int16_t   s_bandBot = 320;
+
+static inline TFT_eSPI& canvas() {
+    return s_canvas ? *s_canvas : hal::getDisplay();
+}
+
 void LauncherView::init() {
     s_pressedSlot    = -1;
     s_pressTimestamp = 0;
@@ -161,7 +172,7 @@ int8_t LauncherView::getHitAppIndex(uint16_t x, uint16_t y) {
 }
 
 void LauncherView::drawWallpaper() {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
 
     uint8_t wpId = Config::getInstance().getWallpaperId();
     if (wpId == CONFIG_WALLPAPER_CUSTOM_SD) {
@@ -238,7 +249,7 @@ void LauncherView::drawWallpaper() {
 }
 
 void LauncherView::drawTopDevBanner() {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillRect(VIEWPORT_X, VIEWPORT_Y, VIEWPORT_WIDTH, 16, 0x10A2);
     tft.drawFastHLine(VIEWPORT_X, VIEWPORT_Y + 16, VIEWPORT_WIDTH, 0x324B);
 
@@ -257,7 +268,7 @@ void LauncherView::drawTopDevBanner() {
 }
 
 void LauncherView::drawBottomPagerBar() {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     uint8_t totalPages = getTotalPages();
 
     tft.fillRect(VIEWPORT_X, PAGER_BAR_Y, VIEWPORT_WIDTH, 38, 0x0821);
@@ -307,22 +318,64 @@ void LauncherView::render(bool forceFullRedraw) {
             s_currentPage = totalPages - 1;
         }
 
-        drawWallpaper();
-        drawTopDevBanner();
-
-        size_t totalApps = core::AppRegistry::getAppCount();
-        if (totalApps == 0) totalApps = 9;
-
-        for (uint8_t slot = 0; slot < APPS_PER_PAGE; slot++) {
-            size_t globalIdx = (size_t)s_currentPage * APPS_PER_PAGE + slot;
-            if (globalIdx < totalApps) {
-                drawAppIcon(slot, (s_pressedSlot == (int8_t)slot));
+        // Flicker-free path: compose the Home Screen in off-screen strips and push each
+        // finished strip in one transfer, so the wallpaper never visibly paints over the
+        // icons (page flips used to flash). Custom image wallpapers are decoded straight
+        // to the panel, so they keep the direct path.
+        static constexpr int16_t BAND_H = 69; // 4 strips x 240x69x2 = 33 KB, freed after
+        bool banded = false;
+        if (Config::getInstance().getWallpaperId() != CONFIG_WALLPAPER_CUSTOM_SD) {
+            TFT_eSprite band(&hal::getDisplay());
+            band.setColorDepth(16);
+            if (band.createSprite(VIEWPORT_WIDTH, BAND_H) != nullptr) {
+                banded = true;
+                const int16_t top = VIEWPORT_Y;
+                const int16_t bot = VIEWPORT_Y + VIEWPORT_HEIGHT;
+                for (int16_t y = top; y < bot; y += BAND_H) {
+                    int16_t h = (y + BAND_H > bot) ? (bot - y) : BAND_H;
+                    // Datum at -y maps screen row y to sprite row 0. Height y+h clips the
+                    // viewport to exactly h rows: sprite primitives clip only against the
+                    // viewport, so it must never extend past the sprite buffer.
+                    band.setViewport(0, -y, VIEWPORT_WIDTH, y + h, true);
+                    s_canvas = &band;
+                    s_bandTop = y;
+                    s_bandBot = y + h;
+                    drawPage();
+                    s_canvas = nullptr;
+                    band.resetViewport();
+                    band.pushSprite(VIEWPORT_X, y, 0, 0, VIEWPORT_WIDTH, h);
+                }
+                band.deleteSprite();
+                s_bandTop = 0;
+                s_bandBot = 320;
             }
         }
-
-        drawBottomPagerBar();
+        if (!banded) {
+            drawPage();
+        }
         s_needsRedraw = false;
     }
+}
+
+void LauncherView::drawPage() {
+    drawWallpaper();
+    drawTopDevBanner();
+
+    size_t totalApps = core::AppRegistry::getAppCount();
+    if (totalApps == 0) totalApps = 9;
+
+    for (uint8_t slot = 0; slot < APPS_PER_PAGE; slot++) {
+        size_t globalIdx = (size_t)s_currentPage * APPS_PER_PAGE + slot;
+        if (globalIdx >= totalApps) continue;
+        // Skip icons outside the strip being composed (avoids re-reading custom
+        // Lua icons from flash for strips they don't touch)
+        int16_t ix = 0, iy = 0;
+        getIconTopLeft(slot, ix, iy);
+        if (iy + ICON_SIZE + 14 < s_bandTop || iy - 2 >= s_bandBot) continue;
+        drawAppIcon(slot, (s_pressedSlot == (int8_t)slot));
+    }
+
+    drawBottomPagerBar();
 }
 
 void LauncherView::update() {
@@ -342,7 +395,7 @@ void LauncherView::drawAppIcon(uint8_t slotIndex, bool pressed) {
     size_t globalIdx = (size_t)s_currentPage * APPS_PER_PAGE + slotIndex;
     if (globalIdx >= totalApps) return;
 
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     const AppItem &app = getAppInfo((uint8_t)globalIdx);
 
     int16_t iconX = 0, iconY = 0;
@@ -405,7 +458,7 @@ void LauncherView::drawIconGlyph(AppID id, int16_t cx, int16_t cy, uint16_t fgCo
 
 void LauncherView::drawPlayStoreGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
     (void)fgColor;
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     // Colorful 4-quadrant Google Play prism triangle
     tft.fillTriangle(cx - 10, cy - 13, cx - 10, cy + 13, cx + 2,  cy,      0x07FF); // Left Cyan
     tft.fillTriangle(cx - 10, cy - 13, cx + 5,  cy - 4,  cx,      cy,      0x07E0); // Top Green
@@ -417,7 +470,7 @@ void LauncherView::drawPlayStoreGlyph(int16_t cx, int16_t cy, uint16_t fgColor) 
 }
 
 void LauncherView::drawSettingsGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.drawCircle(cx, cy, 9, fgColor);
     tft.drawCircle(cx, cy, 8, fgColor);
     tft.fillCircle(cx, cy, 4, 0x324B);
@@ -434,7 +487,7 @@ void LauncherView::drawSettingsGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawAppManagerGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     // 2x2 Android App Grid tiles with a plus/install tile in bottom-right
     tft.fillRoundRect(cx - 12, cy - 12, 10, 10, 2, fgColor);
     tft.fillRoundRect(cx + 2,  cy - 12, 10, 10, 2, fgColor);
@@ -446,7 +499,7 @@ void LauncherView::drawAppManagerGlyph(int16_t cx, int16_t cy, uint16_t fgColor)
 }
 
 void LauncherView::drawWallpapersGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     // Frame + glowing sun + mountain horizon + sparkle
     tft.drawRoundRect(cx - 13, cy - 11, 26, 22, 3, fgColor);
     tft.fillCircle(cx + 5, cy - 4, 4, 0xFFE0);
@@ -457,7 +510,7 @@ void LauncherView::drawWallpapersGlyph(int16_t cx, int16_t cy, uint16_t fgColor)
 }
 
 void LauncherView::drawAboutGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillCircle(cx, cy - 1, 10, fgColor);
     tft.fillRect(cx - 11, cy - 1, 23, 11, 0x3EE0);
     tft.drawLine(cx - 6, cy - 7, cx - 10, cy - 12, fgColor);
@@ -471,7 +524,7 @@ void LauncherView::drawAboutGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawSU7Glyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.drawLine(cx - 14, cy + 3, cx - 8, cy - 3, fgColor);
     tft.drawLine(cx - 8, cy - 3, cx + 3, cy - 3, fgColor);
     tft.drawLine(cx + 3, cy - 3, cx + 13, cy + 3, fgColor);
@@ -486,7 +539,7 @@ void LauncherView::drawSU7Glyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawGalleryGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.drawRoundRect(cx - 13, cy - 10, 26, 20, 2, fgColor);
     tft.drawRoundRect(cx - 12, cy - 9, 24, 18, 2, fgColor);
     tft.fillCircle(cx - 6, cy - 4, 3, 0xFFE0);
@@ -497,7 +550,7 @@ void LauncherView::drawGalleryGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawCalcGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillRoundRect(cx - 11, cy - 13, 22, 6, 1, fgColor);
     tft.drawFastHLine(cx - 9, cy - 2, 5, fgColor);
     tft.drawFastVLine(cx - 7, cy - 4, 5, fgColor);
@@ -509,7 +562,7 @@ void LauncherView::drawCalcGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawPaintGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillCircle(cx, cy, 11, fgColor);
     tft.fillCircle(cx + 4, cy + 4, 3, 0x9175);
     tft.fillCircle(cx - 5, cy - 4, 2, TFT_RED);
@@ -519,7 +572,7 @@ void LauncherView::drawPaintGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawSysInfoGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillRect(cx - 8, cy - 8, 16, 16, fgColor);
     tft.drawRect(cx - 6, cy - 6, 12, 12, 0x05FE);
     tft.fillRect(cx - 2, cy - 2, 4, 4, TFT_WHITE);
@@ -534,7 +587,7 @@ void LauncherView::drawSysInfoGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawFilesGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillRect(cx - 11, cy - 9, 10, 4, fgColor);
     tft.fillRoundRect(cx - 11, cy - 6, 22, 16, 2, fgColor);
     tft.fillRect(cx - 9, cy - 2, 18, 10, 0xFD00);
@@ -542,7 +595,7 @@ void LauncherView::drawFilesGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
 }
 
 void LauncherView::drawTerminalGlyph(int16_t cx, int16_t cy, uint16_t fgColor) {
-    TFT_eSPI &tft = hal::getDisplay();
+    TFT_eSPI &tft = canvas();
     tft.fillRoundRect(cx - 12, cy - 9, 24, 18, 2, 0x0821);
     tft.drawRoundRect(cx - 12, cy - 9, 24, 18, 2, fgColor);
     tft.drawLine(cx - 8, cy - 4, cx - 4, cy - 1, TFT_GREEN);

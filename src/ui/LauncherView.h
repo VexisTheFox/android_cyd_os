@@ -105,6 +105,7 @@ private:
     static int16_t  s_touchDownX;
     static int16_t  s_touchDownY;
 
+    static void drawPage();
     static void drawTopDevBanner();
     static void drawBottomPagerBar();
 

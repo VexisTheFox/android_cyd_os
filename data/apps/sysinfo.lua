@@ -103,6 +103,22 @@ function sysinfo.loadKernelLog()
     sysinfo.logScroll = maxScroll
 end
 
+-- Repaints only the log text rows, one 12px row at a time, so UP/DOWN scrolling no
+-- longer blanks the whole viewport (header and buttons used to flash on every scroll).
+function sysinfo.renderLogLines()
+    local total = #sysinfo.logLines
+    local startIdx = sysinfo.logScroll
+    local y = VP_Y + 24
+    for k = 0, sysinfo.linesPerPage - 1 do
+        local i = startIdx + k
+        gui.fillRect(VP_X, y - 2, VP_W, 12, 0x0000)
+        if i <= total then
+            gui.drawText(VP_X + 4, y, sysinfo.logLines[i], sysinfo.logColors[i] or 0xFFFF, 1)
+        end
+        y = y + 12
+    end
+end
+
 function sysinfo.renderLogViewer()
     gui.fillRect(VP_X, VP_Y, VP_W, VP_H, 0x0000)
 
@@ -117,15 +133,7 @@ function sysinfo.renderLogViewer()
         gui.drawText(VP_X + 130, VP_Y + 6, "[FLASH: /kernel.log]", 0xFFE0, 1)
     end
 
-    local total = #sysinfo.logLines
-    local startIdx = sysinfo.logScroll
-    local endIdx = math.min(total, startIdx + sysinfo.linesPerPage - 1)
-
-    local y = VP_Y + 24
-    for i = startIdx, endIdx do
-        gui.drawText(VP_X + 4, y, sysinfo.logLines[i], sysinfo.logColors[i] or 0xFFFF, 1)
-        y = y + 12
-    end
+    sysinfo.renderLogLines()
 
     gui.drawFastHLine(VP_X, VP_Y + 241, VP_W, 0x4208)
 
@@ -234,13 +242,13 @@ function sysinfo.handleTouch(x, y)
             elseif x >= (VP_X + 62) and x <= (VP_X + 114) then
                 sysinfo.logScroll = math.max(1, sysinfo.logScroll - 8)
                 if sys and sys.beep then sys.beep(1100, 15) end
-                sysinfo.renderLogViewer()
+                sysinfo.renderLogLines()
                 return true
             elseif x >= (VP_X + 118) and x <= (VP_X + 170) then
                 local maxScroll = math.max(1, #sysinfo.logLines - sysinfo.linesPerPage + 1)
                 sysinfo.logScroll = math.min(maxScroll, sysinfo.logScroll + 8)
                 if sys and sys.beep then sys.beep(1100, 15) end
-                sysinfo.renderLogViewer()
+                sysinfo.renderLogLines()
                 return true
             elseif x >= (VP_X + 174) and x <= (VP_X + 234) then
                 if sys and sys.clearKernelLog then
